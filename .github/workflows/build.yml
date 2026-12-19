@@ -1,9 +1,9 @@
 # ==============================================================================
 # Michiko Kernel - Automated Build Workflow
 # Target    : Poco X3 NFC (surya/karna)
-# Branch    : lineage-24.0
-# Runner    : ubuntu-22.04
-# Toolchain : FoxeClang v18.1.8 + FoxGCC ARM32 v17.0
+# Branch    : rebase
+# Runner    : ubuntu-24.04
+# Toolchain : AOSP Clang r614150 + FoxGCC ARM32 v17.0
 # ==============================================================================
 
 name: Supernova Kernel
@@ -18,6 +18,17 @@ on:
       - ".github/**"
 
   workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: 'Tag suffix (optional, prevents same-day release overwrite, e.g. r2 / test)'
+        required: false
+        default: ''
+        type: string
+      thinlto:
+        description: 'Enable ThinLTO'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -57,6 +68,8 @@ jobs:
       TARGET_DEVICE: "POCO X3 NFC (surya/karna)"
       DEFCONFIG: surya_defconfig
       ENABLE_KERNELSU: ${{ matrix.variant == 'KSU' && 'true' || 'false' }}
+      ENABLE_THINLTO: ${{ github.event.inputs.thinlto == 'true' && 'true' || 'false' }}
+      TAG_SUFFIX: ${{ github.event.inputs.tag_suffix || '' }}
       TG_CHAT_ID: "-1003641667794"
       TG_THREAD_ID: "7279"
 
@@ -78,7 +91,7 @@ jobs:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
-          repository: FoxMiko-Labs/kernel_xiaomi_surya
+          repository: Fox-Prjkt/kernel_xiaomi-surya
           ref: rebase
           token: ${{ secrets.GH_PAT }}
           fetch-depth: 5
@@ -127,24 +140,23 @@ jobs:
             rsync dwarves make libdw-dev pkg-config device-tree-compiler
 
       # --------------------------------------------------------------------
-      # 4. Restore FoxeClang cache
+      # 4. Restore AOSP Clang cache
       # --------------------------------------------------------------------
-      - name: Restore FoxeClang cache
+      - name: Restore AOSP Clang cache
         id: cache-clang
         uses: actions/cache@v4
         with:
           path: ${{ env.CLANG_DIR }}
-          key: FoxeClang-18.1.8-20260916
+          key: aosp-clang-r614150
 
-      - name: Download and extract FoxeClang
+      - name: Download and extract AOSP Clang
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$CLANG_DIR"
-          curl -fSL --retry 3 -o foxe-clang.tar.zst \
-            "https://github.com/FoxMiko-Labs/FoxeClang/releases/download/v18.1.8-20260916/FoxeClang-18.1.8-20260916.tar.zst"
-          tar --use-compress-program=zstd -xf foxe-clang.tar.zst \
-            -C "$CLANG_DIR" --strip-components=1
-          rm -f foxe-clang.tar.zst
+          curl -fSL --retry 3 -o aosp-clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+          tar -xf aosp-clang.tar.gz -C "$CLANG_DIR"
+          rm -f aosp-clang.tar.gz
 
       # --------------------------------------------------------------------
       # 5. Restore FoxGCC ARM32 cache
@@ -219,10 +231,22 @@ jobs:
             VARIANT_DISPLAY="Non-KSU"
           fi
 
-          RELEASE_TAG="${DATE_TAG}-${SHORT_SHA}-${VARIANT_LABEL}"
+          # Optional suffix to avoid same-day tag collisions (from workflow_dispatch input)
+          SAFE_SUFFIX=""
+          if [[ -n "${TAG_SUFFIX:-}" ]]; then
+            SAFE_SUFFIX=$(echo "$TAG_SUFFIX" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')
+          fi
+          if [[ -n "$SAFE_SUFFIX" ]]; then
+            NAME_TAG="${DATE_TAG}-${SAFE_SUFFIX}"
+          else
+            NAME_TAG="${DATE_TAG}"
+          fi
+
+          RELEASE_TAG="${NAME_TAG}-${SHORT_SHA}-${VARIANT_LABEL}"
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${RELEASE_TAG}"
 
           echo "DATE_TAG=${DATE_TAG}"               >> "$GITHUB_ENV"
+          echo "NAME_TAG=${NAME_TAG}"               >> "$GITHUB_ENV"
           echo "SHORT_SHA=${SHORT_SHA}"             >> "$GITHUB_ENV"
           echo "VARIANT_LABEL=${VARIANT_LABEL}"     >> "$GITHUB_ENV"
           echo "VARIANT_DISPLAY=${VARIANT_DISPLAY}" >> "$GITHUB_ENV"
@@ -230,10 +254,38 @@ jobs:
           echo "RELEASE_URL=${RELEASE_URL}"         >> "$GITHUB_ENV"
 
           echo "Date tag    : ${DATE_TAG}"
+          echo "Name tag    : ${NAME_TAG}"
           echo "Short SHA   : ${SHORT_SHA}"
           echo "Variant     : ${VARIANT_DISPLAY}"
           echo "Release tag : ${RELEASE_TAG}"
           echo "Release URL : ${RELEASE_URL}"
+
+      # --------------------------------------------------------------------
+      # 8.5. Apply ThinLTO config (optional)
+      # --------------------------------------------------------------------
+      - name: Apply ThinLTO config
+        if: env.ENABLE_THINLTO == 'true'
+        run: |
+          CFG="$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+          echo "Enabling ThinLTO in $CFG"
+          for k in CONFIG_LTO_CLANG CONFIG_THINLTO; do
+            if grep -q "^# ${k} is not set" "$CFG"; then
+              sed -i "s/^# ${k} is not set/${k}=y/" "$CFG"
+            elif grep -q "^${k}=" "$CFG"; then
+              sed -i "s/^${k}=.*/${k}=y/" "$CFG"
+            else
+              echo "${k}=y" >> "$CFG"
+            fi
+          done
+          for k in CONFIG_LTO_NONE; do
+            if grep -q "^${k}=y" "$CFG"; then
+              sed -i "s/^${k}=y/# ${k} is not set/" "$CFG"
+            elif ! grep -q "^# ${k} is not set" "$CFG"; then
+              echo "# ${k} is not set" >> "$CFG"
+            fi
+          done
+          echo "ThinLTO config applied:"
+          grep -n "CONFIG_LTO_CLANG\|CONFIG_THINLTO\|CONFIG_LTO_NONE" "$CFG" || true
 
       # --------------------------------------------------------------------
       # 9. Build kernel
@@ -243,6 +295,7 @@ jobs:
           echo "Device    : $TARGET_DEVICE"
           echo "Defconfig : $DEFCONFIG"
           echo "Variant   : $VARIANT_DISPLAY"
+          echo "ThinLTO   : ${ENABLE_THINLTO:-false}"
           echo "CPU cores : $(nproc --all)"
 
           if [[ ! -f "$KERNEL_DIR/buildci.sh" ]]; then
@@ -285,7 +338,7 @@ jobs:
       # --------------------------------------------------------------------
       - name: Package kernel ZIP
         run: |
-          ZIP_NAME="${KERNEL_NAME}-${VARIANT_LABEL}-${DATE_TAG}.zip"
+          ZIP_NAME="${KERNEL_NAME}-${VARIANT_LABEL}-${NAME_TAG}.zip"
           ZIP_PATH="${GITHUB_WORKSPACE}/${ZIP_NAME}"
 
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
@@ -342,13 +395,14 @@ jobs:
 
           | Key       | Value                    |
           |-----------|--------------------------|
-          | Branch    | \`lineage-24.0\`         |
-          | Runner    | \`ubuntu-22.04\`         |
-          | Clang     | FoxeClang v18.1.8        |
+          | Branch    | \`rebase\`               |
+          | Runner    | \`ubuntu-24.04\`         |
+          | Clang     | AOSP Clang r614150       |
           | GCC ARM32 | FoxGCC v17.0-20260822    |
           | Defconfig | \`${DEFCONFIG}\`         |
           | Variant   | ${VARIANT_DISPLAY}       |
           | KernelSU  | ${ENABLE_KERNELSU}       |
+          | ThinLTO   | ${ENABLE_THINLTO:-false} |
           | Duration  | ${BUILD_DURATION}        |
           | Size      | ${ZIP_SIZE}              |
 

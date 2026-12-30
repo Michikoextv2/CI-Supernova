@@ -438,7 +438,54 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # --------------------------------------------------------------------
-      # 16. Send to Telegram
+      # 16. Upload to SourceForge
+      # --------------------------------------------------------------------
+      - name: Upload to SourceForge
+        env:
+          SF_USER: ${{ secrets.SF_USER }}
+          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+          SF_HOST: frs.sourceforge.net
+          SF_PATH: /home/frs/project/foxlabs-ota/Kernel/Poco X3 NFC/Supernova
+        run: |
+          if [[ -z "$SF_USER" || -z "$SF_SSH_KEY" ]]; then
+            echo "::notice::SourceForge credentials not configured, skipping upload"
+            exit 0
+          fi
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SF_SSH_KEY" > /tmp/sf_key.in
+
+          # Accept either base64-encoded key (recommended) or raw PEM/OpenSSH key
+          if ! grep -q 'PRIVATE KEY' /tmp/sf_key.in; then
+            if base64 -d /tmp/sf_key.in > /tmp/sf_key.dec 2>/dev/null; then
+              mv /tmp/sf_key.dec /tmp/sf_key.in
+            fi
+          fi
+
+          sed -i 's/\r$//' /tmp/sf_key.in
+          if [[ $(wc -l < /tmp/sf_key.in) -le 1 ]] && grep -q '\\n' /tmp/sf_key.in; then
+            sed -i 's/\\n/\n/g' /tmp/sf_key.in
+          fi
+          mv /tmp/sf_key.in ~/.ssh/sf_key
+          chmod 600 ~/.ssh/sf_key
+
+          if ! ssh-keygen -y -f ~/.ssh/sf_key >/dev/null 2>&1; then
+            echo "::error::SF_SSH_KEY is not a valid private key (store it base64-encoded)"
+            rm -f ~/.ssh/sf_key
+            exit 1
+          fi
+
+          ssh-keyscan -H "$SF_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          sftp -i ~/.ssh/sf_key -o IdentitiesOnly=yes -o BatchMode=yes \
+            -b /dev/stdin "$SF_USER@$SF_HOST" <<SFTP
+          put "${ZIP_PATH}" "${SF_PATH}/${ZIP_NAME}"
+          SFTP
+
+          rm -f ~/.ssh/sf_key
+
+      # --------------------------------------------------------------------
+      # 17. Send to Telegram
       # --------------------------------------------------------------------
       - name: Send to Telegram
         env:
@@ -492,7 +539,7 @@ jobs:
           PYEOF
 
       # --------------------------------------------------------------------
-      # 17. Show ccache stats
+      # 18. Show ccache stats
       # --------------------------------------------------------------------
       - name: Show ccache stats
         if: always()
